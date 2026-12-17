@@ -24,6 +24,8 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/diag.hpp"
+
+#include <type_traits>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -96,7 +98,8 @@ __device__ __forceinline__ float sh_mul(float a, float b) {
     asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
     return d;
 }
-__global__ void dm_combine_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
+template<bool Keep>
+__global__ void dm_combine_kernel(float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                   const DmPlan* __restrict__ plan, const float* __restrict__ weights,
                                   const float* __restrict__ shared, float* __restrict__ output, int64_t n_embd, int k,
                                   const volatile uint32_t* peer_done, const volatile uint32_t* host_flag, uint32_t ring,
@@ -117,7 +120,9 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
         const int64_t off = (tk * k + j) * n_embd + col;
         const int kd = s_kind[j];
         if ((unsigned) kd <= 1u) return __fadd_rn(0.0f, parts[off]);   // CUDA0's own and its PCIe share
-        return __ldcv(kd >= 2 ? peer_rows + off : cpu_rows + off);
+        const float x = __ldcv(kd >= 2 ? peer_rows + off : cpu_rows + off);
+        if constexpr (Keep) parts[off] = x;
+        return x;
     };
     float sum = row(0) * weights[0];
     for (int expert = 1; expert < k; ++expert) {
@@ -140,8 +145,8 @@ __device__ __forceinline__ void st_release_gpu(unsigned* p, unsigned v) {
 // own arrival (a dword still holding the tag word is not yet written).  WAITC (with TAG, not DEP): no wait kernel runs
 // before this one; when the layer has CPU entries one thread of the launch waits for the CPU pool's word (cpu_done)
 // and passes the ring on through cpu_seen (device), and the others read the tiers' rows once it has.
-template<int KM, bool DEP, bool TAG = false, bool WAITC = false>
-__global__ void dm_combine4_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
+template<int KM, bool DEP, bool TAG, bool WAITC, bool Keep>
+__global__ void dm_combine4_kernel(float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                    const DmPlan* __restrict__ plan, const float* __restrict__ weights,
                                    const float* __restrict__ shared,
                                    float* __restrict__ output, int64_t n_embd, int k,
@@ -246,6 +251,12 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         }
         if (pmark && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) st_release_gpu(cpu_seen, ring);   // its rows are in
     }
+    // Tagged peer rows have already been released. Preserve their values from registers.
+    if constexpr (Keep) {
+        for (int j = 0; j < k; ++j)
+            if ((unsigned) s_kind[j] > 1u)
+                *reinterpret_cast<float4*>(parts + (tk * k + j) * n_embd + col) = v[j];
+    }
     float sx = v[0].x * w[0], sy = v[0].y * w[0], sz = v[0].z * w[0], sw = v[0].w * w[0];
 #pragma unroll
     for (int j = 1; j < KM; ++j) {
@@ -261,11 +272,11 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
 constexpr bool dm_combine4_on() { return true; }
 }  // namespace
 
-void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* cpu_rows_m, const DmPlan* plan,
+void dec_moe_combine(float* parts, const float* peer_rows_m, const float* cpu_rows_m, const DmPlan* plan,
                      const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k, int n_tok,
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep, const volatile uint32_t* tag_done, const volatile uint32_t* cpu_done,
-                     unsigned* cpu_seen, const float* shared_gate) {
+                     unsigned* cpu_seen, const float* shared_gate, bool keep_rows) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 ||
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
         throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
@@ -282,26 +293,34 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;
-        if (cpu_done != nullptr)
-            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
-                                      weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
-        else if (dep && tag_done != nullptr)
-            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate);
-        else if (dep)
-            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
-        else
-            (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+        auto launch = [&](auto keep) {
+            constexpr bool Keep = decltype(keep)::value;
+            if (cpu_done != nullptr)
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true, Keep>, parts, peer_rows_m, cpu_rows_m, plan,
+                                          weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate);
+            else if (dep && tag_done != nullptr)
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, true, false, Keep>, parts, peer_rows_m, cpu_rows_m, plan, weights,
+                                          shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate);
+            else if (dep)
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, false, false, Keep>, parts, peer_rows_m, cpu_rows_m, plan, weights,
+                                          shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+            else
+                (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, false, false, Keep>, parts, peer_rows_m, cpu_rows_m, plan, weights,
+                                          shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate);
+        };
+        if (keep_rows) launch(std::true_type{});
+        else launch(std::false_type{});
         const auto error = cudaGetLastError();
         if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
         return;
     }
-    dm_combine_kernel<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
-                        static_cast<cudaStream_t>(stream)>>>(parts, peer_rows_m, cpu_rows_m, plan, weights, shared,
-                                                             output, n_embd, int(k), peer_done_m, host_flag_m, ring,
-                                                             shared_gate);
+    auto scalar = [&](auto keep) {
+        dm_combine_kernel<decltype(keep)::value><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok),
+            256, 0, static_cast<cudaStream_t>(stream)>>>(parts, peer_rows_m, cpu_rows_m, plan, weights, shared,
+                                                         output, n_embd, int(k), peer_done_m, host_flag_m, ring, shared_gate);
+    };
+    if (keep_rows) scalar(std::true_type{});
+    else scalar(std::false_type{});
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

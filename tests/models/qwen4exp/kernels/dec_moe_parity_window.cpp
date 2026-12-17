@@ -213,6 +213,7 @@ void window_checks(LayerCase& c, int T) {
                 std::snprintf(what, sizeof what, "tail width-invariance T=%d vs T=1", T);
                 report(what, l, ndw, (size_t) 2 * H);
             }
+            const auto routed = down(d_p2, (size_t) n * H);
             cudaFree(d_p2);
             if (bench) {   // the combine alone, tiers landed 
                 const double uc = time_us(s0, 200, [&] {
@@ -231,11 +232,15 @@ void window_checks(LayerCase& c, int T) {
                 std::snprintf(what, sizeof what, "combine, no wait T=%d", T);
                 report(what, l, nd3, a.size());
                 if (bench) {
-                    const double uc = time_us(s0, 200, [&] {
-                        K::dec_moe_combine(d_parts, h_peer, h_cpu, d_plan, d_w, d_sh, d_bo3, H, KK, T, nullptr, nullptr, 6, s0);
-                    });
-                    std::printf("  bench: combine, no wait T=%d (%d peer, %d cpu rows of %d): %.2f us per launch\n", T, np,
-                                nc, n, uc);
+                    for (bool keep : {false, true}) {
+                        const double uc = time_us(s0, 200, [&] {
+                            K::dec_moe_combine(d_parts, h_peer, h_cpu, d_plan, d_w, d_sh, d_bo3, H, KK, T, nullptr,
+                                               nullptr, 6, s0, false, nullptr, nullptr, nullptr, nullptr, keep);
+                        });
+                        const double bytes = 4.0 * H * (n + 2 * T + (keep ? np + nc : 0));
+                        std::printf("  bench: combine, no wait T=%d (%d peer, %d cpu rows of %d), keep=%d: "
+                                    "%.2f us per launch, %.1f GB/s\n", T, np, nc, n, (int) keep, uc, bytes / (1000 * uc));
+                    }
                 }
                 cudaFree(d_bo3);
             }
@@ -256,7 +261,7 @@ void window_checks(LayerCase& c, int T) {
                 *(volatile uint32_t*) (h_words + 48) = late ? 5u : 6u;
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 K::dec_moe_combine(d_parts, h_peer, h_cpu, d_plan, d_w, d_sh, d_bo4, H, KK, T, nullptr, nullptr, 6, s0, false,
-                                   h_words + 32, h_words + 48, d_seen);
+                                   h_words + 32, h_words + 48, d_seen, nullptr, late != 0);
                 if (late) {   // the peer's rows land, then the pool's word
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                     // Write each word once in order: glibc memcpy can issue overlapping 64-byte vector stores
@@ -274,6 +279,12 @@ void window_checks(LayerCase& c, int T) {
                 }
                 ck(cudaStreamSynchronize(s0), "combine, own wait");
                 const auto c4 = down(d_bo4, (size_t) T * H);
+                if (late) {
+                    const auto kept = down(d_parts, routed.size());
+                    size_t diff = 0;
+                    for (size_t i = 0; i < kept.size(); ++i) diff += kept[i] != routed[i];
+                    report("routed rows after tagged combine", l, diff, kept.size());
+                }
                 size_t out_diff = 0, tag_diff = 0;
                 for (size_t i = 0; i < a.size(); ++i) out_diff += std::memcmp(&a[i], &c4[i], 4) != 0;
                 unsigned seen = 0;
