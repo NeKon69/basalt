@@ -118,10 +118,14 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         std::string item;
         while (std::getline(list, item, ',')) {
             const size_t colon = item.rfind(':');
+            if (colon == std::string::npos) {   // bare FILE: strength comes from the GGUF metadata (default 1.5)
+                o.cvec_files.push_back({item, -1.0f});
+                continue;
+            }
             char* end = nullptr;
-            const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
-            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
-                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
+            const float sc = std::strtof(item.c_str() + colon + 1, &end);
+            if (colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
+                basalt::log::error("basalt", "--control-vector-scaled: expected FILE[:SCALE], got '%s'", item.c_str());
                 { code = 2; return true; }
             }
             o.cvec_files.push_back({item.substr(0, colon), sc});
@@ -136,7 +140,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         o.cvec_last = (int) last.number;
         break;
     }
-    case Flag::cvec_mode: o.cvec_mode = text == "project" ? 0 : 1; break;   // add
+    case Flag::cvec_mode: o.cvec_mode = text == "project" ? 0 : 1; o.cvec_mode_given = true; break;   // add
     case Flag::cvec_dir: {
         const std::string d = args.next(row.name);
         if (d == "per-layer") o.cvec_single = -1;
@@ -227,7 +231,7 @@ std::optional<int> finish_flags(Options& o) {
         o.generates = false;
         o.cvec_files.clear();   // no earlier layer may steer a later tap
         o.cvec_experts.clear();
-    } else if (!o.cvec_experts.empty() && (o.cvec_files.empty() || o.cvec_mode != 0)) {
+    } else if (!o.cvec_experts.empty() && (o.cvec_files.empty() || (o.cvec_mode_given && o.cvec_mode != 0))) {
         basalt::log::error("basalt", "--cvec-experts requires a control vector and --cvec-mode project");
         return 2;
     } else if (!o.dump_layer_positions.empty() || o.dump_layer_cap_mib) {

@@ -153,6 +153,7 @@ struct Options : CommonOptions {
     std::string cvec_experts;
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
+    bool cvec_mode_given = false;          ///< --cvec-mode on the command line (else GGUF metadata may decide)
     int cvec_stream_mask = -1;             ///< global projection: all streams unless explicitly selected
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
