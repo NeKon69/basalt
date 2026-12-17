@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include <cstdint>
 #include <string>
 
 namespace basalt::core {
@@ -18,6 +19,30 @@ namespace basalt::models::qwen4exp {
 struct Options;
 
 namespace measure {
+
+// Allocated before sizing the expert cache, reused across independent prompts.
+struct LayerStates {
+    LayerStates() = default;
+    LayerStates(const LayerStates&) = delete;
+    LayerStates& operator=(const LayerStates&) = delete;
+    ~LayerStates();
+    bool allocate(const Options& o, const core::ModelGeometry& g, std::string& err);
+    void select(size_t tokens);
+    bool write(const std::string& path, std::string& err) const;
+    uint16_t* data = nullptr;
+    uint32_t* routes = nullptr;
+    uint64_t* counts = nullptr;
+    float* sums = nullptr;
+    float* shared_sums = nullptr;
+    uint32_t first = 0;
+private:
+    uint32_t layers = 0, width = 0, streams = 0, positions = 0;
+    uint32_t top_k = 0;
+    uint32_t experts = 0;
+    size_t aggregate_bytes = 0, shared_bytes = 0;
+    size_t row_bytes = 0, route_bytes = 0;
+    bool all = false, batch = false;
+};
 
 struct HostDumpContext {
     const Options* o = nullptr;

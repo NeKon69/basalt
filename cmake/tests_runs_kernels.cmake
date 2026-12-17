@@ -754,6 +754,16 @@ target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
 
+add_executable(layer_states_parity tests/models/qwen4exp/kernels/layer_states_parity.cpp)
+target_include_directories(layer_states_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(layer_states_parity PRIVATE model_qwen4exp ${_gpu_runtime_target})
+basalt_gpu_test(NAME layer_states_parity COMMAND layer_states_parity)
+
+add_executable(expert_sums_parity tests/models/qwen4exp/kernels/expert_sums_parity.cpp)
+target_include_directories(expert_sums_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(expert_sums_parity PRIVATE model_qwen4exp ${_gpu_runtime_target})
+basalt_gpu_test(NAME expert_sums_parity COMMAND expert_sums_parity)
+
 # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
 # `--bench` adds timings on engine-like shapes.
 add_executable(s2_expert_grouped_parity tests/models/qwen4exp/kernels/s2_expert_grouped_parity.cpp)

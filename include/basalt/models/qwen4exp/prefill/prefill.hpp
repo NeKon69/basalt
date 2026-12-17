@@ -188,6 +188,16 @@ public:
     /// with the GPU.  Not called under a layer split.
     std::function<void(int64_t layers_done, int64_t n_layers, int64_t T, int64_t pos0)> on_layer;
 
+    /// Optional BF16 device storage for [position - first, layer, stream, channel] through the end of the prompt.
+    uint16_t* layer_states = nullptr;
+    int layer_states_half = 2;
+    int64_t layer_states_first = 0;
+    /// Two device planes [layer, position - first, k]: int32 expert IDs then FP32 weights.
+    uint32_t* layer_routes = nullptr;
+    uint64_t* expert_counts = nullptr;
+    float* expert_sums = nullptr;
+    float* shared_expert_sums = nullptr;
+
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a

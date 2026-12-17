@@ -1,5 +1,6 @@
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "run.hpp"
+#include "layer_states.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -167,12 +168,24 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
-        m.comb = HcCombine{};
+        // Even a fused read stores this half's updated residual in Rb.
+        if (owner.layer_states) {
+            const auto rc = capture_layer_states(owner.layer_states, owner.layer_states_half, half,
+                                                  owner.layer_states_first, l, g.n_layers, p0, T, D, m.Rb, m.cs);
+            if (rc != cudaSuccess) {
+                err = std::string("prefill: copying layer states: ") + cudaGetErrorString(rc);
+                return false;
+            }
+        }
         if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
             r_widen(m.Rb, T * D, m.cs);
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+            if (basalt::kernels::cvec().projects_experts(l))
+                basalt::kernels::cvec_apply_experts(m.R, l, T, (int) K, m.ids, m.w, m.inj, m.Dm,
+                                                     m.slot_dev, m.comb.Dm != nullptr, m.cs);
             r_narrow(m.Rb, T * D, m.cs);
         }
+        m.comb = HcCombine{};
     }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions

@@ -56,6 +56,12 @@ other slots' work and must not be summed across slots.
 | Flag | Binary | What it does |
 |---|---|---|
 | `--dump-residual`, `--dump-mixed`, `--dump-final-r` | CLI | Write residual or head inputs as f32, for bisecting. |
+| `--dump-layer-states PATH` | CLI | qwen4exp: [decoder outputs](layer-states.md) from one unsteered prefill on one GPU, no generation. |
+| `--dump-layer-states-batch MANIFEST.jsonl --dump-layer-states-dir DIR` | CLI | qwen4exp: [load once for independent prompts](layer-states.md#batch-from-jsonl), one `DIR/<id>.bls` per row. |
+| `--dump-layer-routes-only` | CLI | qwen4exp: [batch MoE routes only](layer-states.md#routes-only-batches), no residual capture. The cap applies to route bytes. |
+| `--dump-expert-sums PATH` | CLI | qwen4exp: [batch expert sums](layer-states.md#expert-sums), with routed firing counts and a shared expert sidecar. |
+| `--dump-layer-half 1\|2` | CLI | Snapshot the [layer residual](layer-states.md) after attention/GDN (`1`) or FFN (`2`, default). |
+| `--dump-layer-positions last\|all`, `--dump-layer-cap-mib N` | CLI | Positions (default `last`) and maximum layer payload (default 256 MiB). |
 | `--dump-routing` | CLI | Routed expert ids and weights per layer and position. |
 | `--spec-oracle FILE` | CLI | With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test. |
 | `--prefill-until P` | CLI | Batch the first P prompt positions; run the rest teacher-forced. |

@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "layer_routes.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -49,6 +50,14 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         return false;
     }
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
+    if (owner.layer_routes) {
+        const auto rc = capture_routes(owner.layer_routes, owner.layer_states_first, run.pos0 + run.n, l,
+                                       g.n_layers, p0, T, K, m.ids, m.w, m.cs);
+        if (rc != cudaSuccess) {
+            err = std::string("prefill: copying layer routes: ") + cudaGetErrorString(rc);
+            return false;
+        }
+    }
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
     if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)

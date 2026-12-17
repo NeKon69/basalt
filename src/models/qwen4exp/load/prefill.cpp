@@ -3,7 +3,8 @@
 
 namespace basalt::models::qwen4exp::generate {
 
-int prefill(Context& context) {
+// A group shares only the scratch layout and its loan from the expert cache.
+static int prefill_group(Context& context, size_t& next) {
     auto& o = *context.o;
     auto& multi_gpu = *context.multi_gpu;
     auto& err = *context.err;
@@ -16,7 +17,8 @@ int prefill(Context& context) {
     auto& srcp = *context.srcp;
     auto& xcache = *context.xcache;
     auto& prefill_ms = *context.prefill_ms;
-    auto& n_prompt = *context.n_prompt;
+    const auto& prompts = o.layer_prompts;
+    const int64_t n_prompt = prompts.empty() ? *context.n_prompt : (int64_t) prompts[next].tokens.size();
     auto& tok = *context.tok;
     auto& host_res = *context.host_res;
     auto& res_put = context.res_put;
@@ -31,8 +33,11 @@ int prefill(Context& context) {
     basalt::prefill::Prefill prefill;
     double prefill_batched_ms = 0;
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
-    const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
-    if (o.prefill_chunk > 0 && n_prompt > 1) {
+    auto* states = context.layer_states;
+    const int64_t initial_chunk = o.prefill_chunk;
+    const int64_t n_batched = states ? n_prompt :
+        (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
+    if (o.prefill_chunk > 0 && (states || n_prompt > 1)) {
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
         if (!host_res.empty() && d_res != nullptr) {
@@ -76,7 +81,25 @@ int prefill(Context& context) {
                           borrow_bytes)) {
             return fatal_start_error(err);
         }
-        if (!o.mtp.empty()) {
+        if (states) {
+            prefill.layer_states = states->data;
+            if (o.dump_layer_half) prefill.layer_states_half = o.dump_layer_half;
+            prefill.layer_routes = states->routes;
+            prefill.expert_counts = states->counts;
+            prefill.expert_sums = states->sums;
+            prefill.shared_expert_sums = states->shared_sums;
+            // The legacy writer reads the session's FP32 row. Source it independently from the chunk handoff.
+            if (!o.dump_residual.empty()) {
+                prefill.on_chunk = [&](const float* rows, int64_t T, int64_t p0, std::string& e) {
+                    if (p0 + T != n_prompt) return true;
+                    const size_t d = (size_t) g.hc * g.n_embd;
+                    if (cudaMemcpyAsync(ss.R, rows + (T - 1) * d, d * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, (cudaStream_t) main_cs) == cudaSuccess) return true;
+                    e = "prefill: copying the final residual failed";
+                    return false;
+                };
+            }
+        } else if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 return fatal_start_error(err);
             }
@@ -89,7 +112,26 @@ int prefill(Context& context) {
             };
         }
         const Clock::time_point tp0 = Clock::now();
-        if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
+        if (states) {
+            // request_chunk rounds to 256 rows. Within one bucket a fresh invocation would take
+            // exactly the same chunk and displace the same expert slots, even under auto sizing.
+            const auto bucket = [](int64_t n) { return serve_loans::request_chunk(n, INT64_MAX); };
+            do {
+                const auto& ids = prompts.empty() ? o.tokens : prompts[next].tokens;
+                const auto& path = prompts.empty() ? o.dump_layer_states : prompts[next].path;
+                if (next) basalt::core::session_zero(ss, g, nullptr, main_cs);
+                states->select(ids.size());
+                prefill.layer_states_first = states->first;
+                if (!prefill.run(ids.data(), (int64_t) ids.size(), 0, err) ||
+                    (!states->sums && !states->write(path, err))) {
+                    if (!prompts.empty()) err = o.dump_layer_batch + " line " + std::to_string(next + 1) + ": " + err;
+                    return fatal_start_error(err);
+                }
+                if (prompts.empty()) return measure::write_host_dumps({&o, &g, &ss}, err);
+                if (++next == prompts.size()) return 0;
+            } while (bucket((int64_t) prompts[next].tokens.size()) == bucket(n_prompt));
+            o.prefill_chunk = initial_chunk;
+        } else if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             return fatal_start_error(err);
         }
         // refill the lent slots from the arena and give them back to the decode tier
@@ -112,6 +154,7 @@ int prefill(Context& context) {
             basalt::log::info("basalt generate", "%zu lent slots refilled in %.1f ms", lent.size(),
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
         }
+        if (states) return 0;
         prefill_batched_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
         prefill_ms += prefill_batched_ms;
         pos_start = n_batched;
@@ -131,6 +174,23 @@ int prefill(Context& context) {
     // The last prompt token is the first verify window (T = 1).
     context.spec_pos = &pos_start;
     return decode(context);
+}
+
+int prefill(Context& context) {
+    size_t next = 0;
+    const size_t count = context.o->layer_prompts.size();
+    if (!count) return prefill_group(context, next);
+    const auto start = Clock::now();
+    while (next < count) {
+        if (const int rc = prefill_group(context, next)) return rc;
+    }
+    if (!context.o->dump_expert_sums.empty() &&
+        !context.layer_states->write(context.o->dump_expert_sums, *context.err))
+        return fatal_start_error(*context.err);
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    basalt::log::info("basalt generate", "layer capture: %zu prompts in %.1f ms (%.2f ms/prompt, excluding load)",
+                      count, ms, ms / (double) count);
+    return 0;
 }
 
 }
