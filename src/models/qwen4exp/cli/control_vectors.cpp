@@ -8,11 +8,49 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 namespace basalt::models::qwen4exp::cli {
+
+static bool load_extras(const std::string& path, int64_t experts, const std::vector<float>& s,
+                        std::vector<float>& extra, std::string& err) {
+    if (experts <= 0) { err = "--cvec-experts requires routed experts"; return false; }
+    std::ifstream input(path);
+    if (!input) { err = "cannot open " + path; return false; }
+    extra.assign(s.size() * experts, 0.0f);
+    std::vector<bool> seen(extra.size());
+    std::string line;
+    int number = 0;
+    while (std::getline(input, line)) {
+        ++number;
+        std::istringstream row(line.substr(0, line.find('#')));
+        if ((row >> std::ws).eof()) continue;
+        int l, e;
+        float strength;
+        std::string trailing;
+        const auto where = path + ":" + std::to_string(number) + ": ";
+        if (!(row >> l) || !std::isspace(row.peek()) || !(row >> e) || !std::isspace(row.peek()) ||
+            !(row >> strength) || !std::isfinite(strength) || row >> trailing) {
+            err = where + "expected layer expert strength";
+            return false;
+        }
+        if (l < 1 || (size_t) l >= s.size() || !s[l] || e < 0 || e >= experts) {
+            err = where + "expected a steered layer and a valid routed expert";
+            return false;
+        }
+        const size_t i = l * experts + e;
+        if (seen[i]) { err = where + "duplicate layer/expert pair"; return false; }
+        seen[i] = true;
+        extra[i] = strength;
+    }
+    if (!input.eof()) { err = "cannot read " + path; return false; }
+    return true;
+}
 
 // --control-vector-scaled: llama.cpp's `common_control_vector_load` (every file's `direction.<l>` times its scale,
 // summed; layer 0 has none) and `llama_adapter_cvec::apply` with the projection-mode patch (project: the unit
@@ -79,9 +117,13 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
         ++steered;
     }
     if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
-    if (!basalt::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err)) return false;
+    std::vector<float> extra;
+    if (!o.cvec_experts.empty() && !load_extras(o.cvec_experts, g.n_expert, s, extra, err)) return false;
+    if (!basalt::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err, extra, o.cvec_stream_mask))
+        return false;
     summary = std::string(o.cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
               (single >= 0 ? ":single" + std::to_string(single) : "");
+    if (!extra.empty()) summary += ":experts";
     // the line llama.cpp's patched build prints, so a log shows the same thing
     basalt::log::info("basalt generate", "control vector mode = %s, dir = %s, layers %d..%d (%d steered)",
                  o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);

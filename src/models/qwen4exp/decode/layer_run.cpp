@@ -556,17 +556,20 @@ st_begin(layer, 5, stream);
     st_end(layer, 5, stream);    dump_half(bb, g, layer, bb.block_out, (uint64_t) g.n_embd, g.n_embd, stream);    dump_half(bb, g, layer, bb.inject, (uint64_t) 2 * g.n_embd + g.hc, g.hc, stream);    st_begin(layer, 6, stream);
     const bool steer = basalt::kernels::cvec().covers(layer);   // --control-vector-scaled: after this write
     try {
-        if (!(g_fused_gr && basalt::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr))) {
+        const bool fused = g_fused_gr && basalt::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
+        if (!fused) {
             gr_write(bb.R, bb.block_out, bb.inject, gs, bb.R, stream);
-            if (steer) basalt::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
+            if (steer) basalt::kernels::cvec_apply_post(bb.R, layer, 1, nullptr, nullptr, stream);
         } else if (layer == g.n_layers - 1) {
             gr_write(bb.R, bb.block_out, bb.inject2, gs, bb.R, stream);   // materialise R for the head
-            if (steer) basalt::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
+            if (steer) basalt::kernels::cvec_apply_post(bb.R, layer, 1, nullptr, nullptr, stream);
         } else if (steer) {
             // the write the next layer's fused read would have folded, then the vector
-            basalt::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, bb.block_out, g.n_embd, bb.inject2, g.hc,
-                                        true, stream);
+            basalt::kernels::cvec_apply_post(bb.R, layer, 1, bb.block_out, bb.inject2, stream);
         }
+        if (steer && basalt::kernels::cvec().projects_experts(layer))
+            basalt::kernels::cvec_apply_experts(bb.R, layer, 1, (int) k, mb.ids, mb.weights,
+                                                 fused ? bb.inject2 : bb.inject, parts, nullptr, false, stream);
     } catch (const std::exception& e) {
         err = std::string("block_layer_post: ") + e.what();
         return false;

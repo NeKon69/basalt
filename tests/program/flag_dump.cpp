@@ -119,6 +119,9 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read); put("qwen4exp.cvec_files", o.cvec_files);
     put("qwen4exp.cvec_first", o.cvec_first); put("qwen4exp.cvec_last", o.cvec_last); put("qwen4exp.cvec_mode", o.cvec_mode);
     put("qwen4exp.cvec_single", o.cvec_single); put("qwen4exp.prompt_cache_every", o.prompt_cache_every);
+    put("qwen4exp.cvec_experts", o.cvec_experts);
+    put("qwen4exp.cvec_stream_mask", o.cvec_stream_mask);
+    put("qwen4exp.dump_expert_sums", o.dump_expert_sums);
 }
 #endif
 

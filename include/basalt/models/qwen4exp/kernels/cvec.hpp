@@ -5,7 +5,7 @@
 // After layer l's FFN write - llama.cpp's `build_cvec(res_hc, il)` right after the layer's second
 // `build_hc_combine` - every one of the hc residual streams h of every token becomes
 //
-//   project:  h <- h - s_l (h . v_l) v_l        v_l = d / |d|, s_l = |d|, d = the scaled direction
+//   project (selected streams only): h <- h - s_l (h . v_l) v_l    v_l = d / |d|, s_l = |d|, d = the scaled direction
 //   add:      h <- h + d                        llama.cpp's stock additive control vector
 //
 // for l in [first, last].  `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with
@@ -27,6 +27,7 @@ struct Cvec {
     const float* s = nullptr;     ///< device, n_layers: project = s_l, add = 1; 0 = the layer is not steered
     const int* on = nullptr;      ///< device int: 0 = this request runs the stock model
     int mode = 0;                 ///< 0 = project, 1 = add
+    int stream_mask = -1;         ///< bit c enables the global projection on stream c; -1 selects all
     int first = 0, last = -1;     ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
     bool loaded() const { return dir != nullptr; }
@@ -34,6 +35,9 @@ struct Cvec {
     /// per request: it changes where the residual write happens, so the graphs depend on it.
     bool covers(int64_t l) const { return loaded() && l >= first && l <= last && l < (int64_t) steered.size() && steered[(size_t) l]; }
     std::vector<bool> steered;    ///< host copy of s_l != 0
+    int experts = 0;
+    std::vector<bool> extra;
+    bool projects_experts(int64_t l) const { return experts && covers(l) && extra[(size_t) l]; }
 };
 
 /// The loaded vector (empty until `cvec_upload`).
@@ -41,7 +45,12 @@ const Cvec& cvec();
 
 /// Upload a vector built by the loader: `dir` is n_layers * n_embd, `s` n_layers (see `Cvec`).  Starts ON.
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err);
+                 int64_t n_embd, int64_t hc, std::string& err, const std::vector<float>& extra = {}, int stream_mask = -1);
+
+/// After cvec_apply, subtract each listed pick's weighted, gated projection. Decode rows are in
+/// router order; prefill maps each pick to a grouped row via slot. R and inj are tightly packed.
+void cvec_apply_experts(float* R, int64_t layer, int64_t T, int k, const int32_t* ids, const float* weights,
+                        const float* inj, const void* rows, const int32_t* slot, bool bf16, void* stream);
 
 /// A split: put the loaded vector's tables on the CURRENT device too (cvec_apply uses the tables of the device it
 /// runs on, and every stage of a layer split or a prompt split applies the vector on its own card).  No-op without a
@@ -58,5 +67,11 @@ bool cvec_enabled();
 /// whose writes are folded into the next layer's read; without it, R must already hold the layer's output.
 void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* bo, int64_t bo_ld, const float* inj,
                 int64_t inj_ld, bool write, void* stream);
+
+/// Packed decode and verify rows. Supply bo and inj only when the FFN write is still pending.
+inline void cvec_apply_post(float* R, int64_t layer, int64_t T, const float* bo, const float* inj, void* stream) {
+    const auto& v = cvec();
+    cvec_apply(R, layer, T, v.hc * v.n_embd, bo, v.n_embd, inj, v.hc, bo != nullptr, stream);
+}
 
 }  // namespace basalt::kernels

@@ -130,6 +130,106 @@ int main() {
         check(worst < 1e-3, "s = 1 projects the direction out");
     }
 
+    // A unit residual projection must not cancel the additional expert correction.
+    {
+        constexpr int E = 256, K = 8, pick = 3;
+        const auto projected = down(dR, R.size());
+        std::vector<float> extra(L * E), weights(T * K, 1.f / K), rows(T * K * N);
+        std::vector<int> ids(T * K), slots(T * K);
+        std::vector<uint16_t> grouped(rows.size());
+        extra[kLayer * E + 19] = 0.75f;
+        for (int i = 0; i < T * K; ++i) {
+            ids[i] = i % K == pick && i >= K ? 19 : i % K;
+            slots[i] = T * K - 1 - i;
+            for (int j = 0; j < N; ++j) {
+                const float f = nd(rng);
+                uint32_t bits;
+                std::memcpy(&bits, &f, 4);
+                bits &= 0xffff0000u;
+                grouped[slots[i] * N + j] = (uint16_t) (bits >> 16);
+                std::memcpy(&rows[i * N + j], &bits, 4);
+            }
+        }
+        auto* di = dalloc<int>(ids.size());
+        auto* ds = dalloc<int>(slots.size());
+        auto* dw = dalloc<float>(weights.size());
+        auto* dr = dalloc<float>(rows.size());
+        auto* dg = dalloc<uint16_t>(grouped.size());
+        up(di, ids); up(ds, slots); up(dw, weights); up(dr, rows); up(dg, grouped);
+        auto apply = [&](int t, int count) {
+            k::cvec_apply_experts(dR + t * D, kLayer, count, K, di + t * K, dw + t * K, dinj + t * HC,
+                                  dr + t * K * N, nullptr, false, nullptr);
+        };
+        apply(0, T);
+        check(down(dR, R.size()) == projected, "no expert table: unchanged");
+        // Even a zero global mask must leave expert corrections active on every stream.
+        if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, err, extra, 0)) return 2;
+        k::cvec_apply_post(dR, kLayer, T, nullptr, nullptr, nullptr);
+        check(down(dR, R.size()) == projected, "zero global mask with an expert table: residual unchanged");
+        apply(0, T);
+        const auto got = down(dR, R.size());
+        check(!std::memcmp(got.data(), projected.data(), D * 4), "unlisted picks are unchanged");
+        const float* v = dir.data() + kLayer * N;
+        double absolute = 0, relative = 0;
+        for (int t = 1; t < T; ++t) {
+            const int i = t * K + pick;
+            double dot = 0;
+            for (int j = 0; j < N; ++j) dot += (double) v[j] * rows[i * N + j];
+            for (int c = 0; c < HC; ++c) {
+                const double gate = 2 / (1 + std::exp(-(double) inj[t * HC + c] / HC));
+                for (int j = 0; j < N; ++j) {
+                    const int d = t * D + c * N + j;
+                    const double ref = projected[d] - gate * weights[i] * 0.75 * dot * v[j];
+                    const double diff = std::fabs(got[d] - ref);
+                    absolute = std::fmax(absolute, diff);
+                    relative = std::fmax(relative, diff / std::fmax(1e-12, std::fabs(ref)));
+                }
+            }
+        }
+        std::printf("    expert max abs %.3g rel %.3g\n", absolute, relative);
+        check(absolute < 1e-6 && got != projected, "only expert 19 contributes the extra projection");
+        up(dR, projected);
+        for (int t = 0; t < T; ++t) apply(t, 1);
+        check(down(dR, R.size()) == got, "single-token and window results match");
+        cudaStream_t stream;
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+        ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+        k::cvec_apply_experts(dR, kLayer, T, K, di, dw, dinj, dg, ds, true, stream);
+        ck(cudaStreamEndCapture(stream, &graph), "end capture");
+        ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+        for (bool on : {false, true}) {
+            k::cvec_set_enabled(on);
+            up(dR, projected);
+            ck(cudaDeviceSynchronize(), "upload");
+            ck(cudaGraphLaunch(exec, stream), "replay");
+            ck(cudaStreamSynchronize(stream), "expert graph");
+            check(down(dR, R.size()) == (on ? got : projected), "grouped BF16 rows follow the request switch");
+        }
+        cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(stream);
+        cudaEvent_t start, stop;
+        ck(cudaEventCreate(&start), "start");
+        ck(cudaEventCreate(&stop), "stop");
+        for (int count : {1, (int) T - 1}) {
+            constexpr int repeats = 1000;
+            apply(1, count);
+            ck(cudaEventRecord(start), "start");
+            for (int i = 0; i < repeats; ++i) apply(1, count);
+            ck(cudaEventRecord(stop), "stop");
+            ck(cudaEventSynchronize(stop), "sync");
+            float ms;
+            ck(cudaEventElapsedTime(&ms, start, stop), "elapsed");
+            const double us = ms * 1000 / repeats;
+            const double bytes = 4.0 * (count * ((2 * HC + 1) * N + HC + 3 * K) + N);
+            std::printf("    expert T=%d N=%d one hit: %.3f us, %.1f GB/s\n", count, (int) N, us, bytes / (us * 1000));
+        }
+        cudaEventDestroy(start); cudaEventDestroy(stop);
+        cudaFree(di); cudaFree(ds); cudaFree(dw); cudaFree(dr); cudaFree(dg);
+        if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, err)) return 2;
+        check(!k::cvec().projects_experts(kLayer), "reloading without experts clears the table");
+    }
+
     // ---- 4. a layer without a direction
     up(dR, R);
     k::cvec_apply(dR, kOff, T, D, nullptr, 0, nullptr, 0, false, nullptr);
@@ -196,13 +296,39 @@ int main() {
             }
         std::printf("    write + project: max |err| %.3g\n", worst);
         check(worst < 1e-4, "on, pending write: the write, then the projection");
+
+        // Decode one row at a time vs a verify window, with a folded or already materialized FFN write.
+        for (int mask : {0, 2, 5, 15}) {
+            if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, err, {}, mask)) return 2;
+            auto expected = fused;
+            for (int t = 0; t < T; ++t)
+                for (int c = 0; c < HC; ++c) {
+                    if (!(mask & (1 << c))) continue;
+                    const int i = t * D + c * N;
+                    std::memcpy(expected.data() + i, both.data() + i, N * sizeof(float));
+                }
+            for (bool pending : {false, true}) {
+                std::printf("    mask=%d pending=%d\n", mask, (int) pending);
+                up(dR, pending ? R : fused);
+                for (int t = 0; t < T; ++t)
+                    k::cvec_apply_post(dR + t * D, kLayer, 1, pending ? dbo + t * N : nullptr,
+                                       pending ? dinj + t * HC : nullptr, nullptr);
+                const auto decode = down(dR, R.size());
+                up(dR, pending ? R : fused);
+                k::cvec_apply_post(dR, kLayer, T, pending ? dbo : nullptr, pending ? dinj : nullptr, nullptr);
+                const auto verify = down(dR, R.size());
+                check(!std::memcmp(decode.data(), verify.data(), R.size() * sizeof(float)), "decode == verify (bitwise)");
+                check(!std::memcmp(verify.data(), expected.data(), R.size() * sizeof(float)),
+                      "each stream matches default projection or stock FFN write (bitwise)");
+            }
+        }
     }
 
     // ---- 2. add
     std::printf("add\n");
     for (int64_t j = 0; j < N; ++j) dir[(size_t) (kLayer * N + j)] *= 0.1f;   // d = 0.1 v, s = 1
     s[(size_t) kLayer] = 1.0f;
-    if (!k::cvec_upload(dir, s, /*add*/ 1, 4, 44, N, HC, err)) return 2;
+    if (!k::cvec_upload(dir, s, /*add*/ 1, 4, 44, N, HC, err, {}, 2)) return 2;
     up(dR, R);
     k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
     ck(cudaDeviceSynchronize(), "add");

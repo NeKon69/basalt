@@ -25,6 +25,19 @@ struct Options : CommonOptions {
     int ple_inflight = model::flag_default::ple_inflight;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = model::flag_default::ple_delay_us;   ///< fault injection: every row read completes no earlier than this
     std::string dump_residual;
+    std::string dump_layer_states;
+    std::string dump_layer_batch, dump_layer_dir;
+    std::string dump_expert_sums;
+    bool dump_layer_routes_only = false;
+    struct LayerPrompt {
+        std::string path;
+        std::vector<int64_t> tokens;
+    };
+    std::vector<LayerPrompt> layer_prompts;
+    bool capture_layers() const { return !dump_layer_states.empty() || !dump_layer_batch.empty(); }
+    int dump_layer_half = 0;            // unset: 2 (post-FFN)
+    std::string dump_layer_positions;   // empty: last
+    uint32_t dump_layer_cap_mib = 0;    // unset: 256
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the large GEMV does not.
     std::string dump_mixed;
@@ -137,8 +150,10 @@ struct Options : CommonOptions {
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
     std::vector<std::pair<std::string, float>> cvec_files;
+    std::string cvec_experts;
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
+    int cvec_stream_mask = -1;             ///< global projection: all streams unless explicitly selected
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;

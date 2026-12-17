@@ -178,9 +178,9 @@ conversation-cache-slots.doc = {type = "integer", default = "4", text = "Most pa
 conversation-cache-min-free-mib.flag = {value = "N", type = "count", limit = "mib", default = 2560}
 conversation-cache-min-free-mib.help = "--serve: physical RAM floor when parking (default {default})"
 conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "Physical RAM kept free when parking."}
-ram-reserve-mib.flag = {value = "N", type = "count", limit = "mib", default = 2048}
+ram-reserve-mib.flag = {value = "N", type = "count", limit = "mib", default = 512}
 ram-reserve-mib.help = "RAM left free for the rest of the system (default {default}); the expert tiers leave\nit and the --serve RAM guard holds it (0 = keep nothing, guard off)"
-ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"}
+ram-reserve-mib.doc = {type = "MiB", default = "512", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"}
 conversation-cache-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = 0}
 conversation-cache-min-tokens.help = "--serve: park only conversations of at least N tokens (default {default} = park every one)"
 conversation-cache-min-tokens.doc = {type = "tokens", default = "0", text = "Park only conversations of at least this many tokens."}
@@ -269,9 +269,15 @@ control-vector-layer-range.doc = {type = "`A B`", default = "1 to last layer", t
 cvec-mode.flag = {value = "add|project", type = "choice", choices = ["project", "add"], default = "add", error = "--cvec-mode: add or project, got '{value}'", models = ["qwen4exp"]}
 cvec-mode.help = "h += s v (default) or h -= s (h.v) v with v unit"
 cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."}
+cvec-stream-mask.flag = {value = "N", type = "count", limit = "i32", models = ["qwen4exp"]}
+cvec-stream-mask.help = "global project only: bit i selects residual stream i (default all, 0 none)"
+cvec-stream-mask.doc = {type = "nonnegative integer", default = "all streams", text = "Qwen4exp. Bit `i` selects stream `i` for the global projection. `2` selects only stream 1; `0` selects none. Add mode and expert projections ignore the mask."}
 cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"]}
 cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
 cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
+cvec-experts.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
+cvec-experts.help = "extra routed projections in project mode: layer expert strength per line"
+cvec-experts.doc = {type = "file", default = "off", text = "Qwen4exp MoE, project mode. [Extra routed expert strengths](cvec-experts.md)."}
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
 prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}
@@ -284,6 +290,30 @@ dump-mixed.doc_in = "dump-residual"
 dump-final-r.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
 dump-final-r.help = "append the residual after the last layer (hc x n_embd, f32; the MTP head's input)\nafter every position"
 dump-final-r.doc_in = "dump-residual"
+dump-layer-states.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
+dump-layer-states.help = "one unsteered prefill, no generation; BF16 decoder outputs"
+dump-layer-states.doc = {binary = "CLI", text = "qwen4exp: [decoder outputs](layer-states.md) from one unsteered prefill on one GPU, no generation."}
+dump-layer-states-batch.flag = {value = "MANIFEST.jsonl", type = "string", models = ["qwen4exp"]}
+dump-layer-states-batch.help = "load independent {id,tokens} prompts once; use --dump-layer-states-dir\nor --dump-expert-sums"
+dump-layer-states-batch.doc = {binary = "CLI", text = "qwen4exp: [load once for independent prompts](layer-states.md#batch-from-jsonl), one `DIR/<id>.bls` per row."}
+dump-layer-states-dir.flag = {value = "DIR", type = "string", models = ["qwen4exp"]}
+dump-layer-states-dir.help = "where --dump-layer-states-batch writes its DIR/<id>.bls files"
+dump-layer-states-dir.doc_in = "dump-layer-states-batch"
+dump-layer-routes-only.flag = {models = ["qwen4exp"]}
+dump-layer-routes-only.help = "with --dump-layer-states-batch: capture only MoE decisions in DIR/<id>.bls.routes"
+dump-layer-routes-only.doc = {binary = "CLI", text = "qwen4exp: [batch MoE routes only](layer-states.md#routes-only-batches), no residual capture. The cap applies to route bytes."}
+dump-expert-sums.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
+dump-expert-sums.help = "with --dump-layer-states-batch: write weighted routed expert sums and\nfiring counts to PATH and shared expert sums to PATH.shared"
+dump-expert-sums.doc = {binary = "CLI", text = "qwen4exp: [batch expert sums](layer-states.md#expert-sums), with routed firing counts and a shared expert sidecar."}
+dump-layer-half.flag = {value = "1|2", type = "choice", choices = ["1", "2"], error = "--dump-layer-half: 1 or 2, got '{value}'", models = ["qwen4exp"]}
+dump-layer-half.help = "BF16 layer states after attention/GDN (1) or FFN (2, default)"
+dump-layer-half.doc = {binary = "CLI", text = "Snapshot the [layer residual](layer-states.md) after attention/GDN (`1`) or FFN (`2`, default)."}
+dump-layer-positions.flag = {value = "last|all", type = "choice", choices = ["last", "all"], error = "--dump-layer-positions: last or all, got '{value}'", models = ["qwen4exp"]}
+dump-layer-positions.help = "prompt positions the dump keeps (default last)"
+dump-layer-positions.doc = {binary = "CLI", text = "Positions (default `last`) and maximum layer payload (default 256 MiB)."}
+dump-layer-cap-mib.flag = {value = "N", type = "count", limit = "mib", models = ["qwen4exp"]}
+dump-layer-cap-mib.help = "maximum layer payload in MiB (default 256)"
+dump-layer-cap-mib.doc_in = "dump-layer-positions"
 stage-timing.flag = {models = ["qwen4exp"]}
 stage-timing.help = "per-stage KERNEL-COUNT shares.  NOT a time profile: an uncaptured\nevent interval includes host gaps, so run with --gpu-only-full first"
 stage-timing.doc = {binary = "CLI", text = "Per-stage shares by kernel count. Needs `--no-capture`."}

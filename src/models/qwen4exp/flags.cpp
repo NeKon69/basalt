@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -28,6 +29,33 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     switch (row.id) {
     case Flag::prompt_cache_every: o.prompt_cache_every = value.number; break;
     case Flag::dump_residual: o.dump_residual = text; break;
+    case Flag::dump_layer_states:
+        o.dump_layer_states = text;
+        if (text.empty()) { basalt::log::error("basalt", "--dump-layer-states needs a path"); code = 2; }
+        break;
+    case Flag::dump_layer_states_batch:
+        o.dump_layer_batch = text;
+        if (text.empty()) { basalt::log::error("basalt", "--dump-layer-states-batch needs a path"); code = 2; }
+        break;
+    case Flag::dump_layer_states_dir:
+        o.dump_layer_dir = text;
+        if (text.empty()) { basalt::log::error("basalt", "--dump-layer-states-dir needs a path"); code = 2; }
+        break;
+    case Flag::dump_layer_routes_only: o.dump_layer_routes_only = true; break;
+    case Flag::dump_expert_sums:
+        o.dump_expert_sums = text;
+        if (text.empty()) { basalt::log::error("basalt", "--dump-expert-sums needs a path"); code = 2; }
+        break;
+    case Flag::dump_layer_half: o.dump_layer_half = text == "1" ? 1 : 2; break;
+    case Flag::dump_layer_positions: o.dump_layer_positions = text; break;   // last|all: the table's Choice
+    case Flag::dump_layer_cap_mib:
+        if (value.number <= 0 || value.number > 0xFFFFFFFFll) {
+            basalt::log::error("basalt", "--dump-layer-cap-mib needs a positive integer");
+            code = 2;
+            break;
+        }
+        o.dump_layer_cap_mib = (uint32_t) value.number;
+        break;
     case Flag::dump_mixed: o.dump_mixed = text; break;
     case Flag::dump_routing: o.dump_routing = text; break;
     case Flag::ple_row_cache: o.ple_row_cache = value.number; break;
@@ -82,6 +110,8 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
     case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
+    case Flag::cvec_experts: o.cvec_experts = text; break;
+    case Flag::cvec_stream_mask: o.cvec_stream_mask = (int) value.number; break;
     case Flag::control_vector_scaled: {
         // FILE:SCALE, comma-separated; the LAST colon splits
         std::stringstream list(args.next(row.name));
@@ -168,6 +198,42 @@ std::optional<int> finish_flags(Options& o) {
         return 2;
     }
     if (o.diag_batch_check) o.serve = true;   // the batch slots exist in the serving engine, which runs the check
+    if (o.dump_layer_half && (!o.capture_layers() || o.dump_layer_routes_only || !o.dump_expert_sums.empty())) {
+        basalt::log::error("basalt", "--dump-layer-half requires a residual layer-state dump");
+        return 2;
+    }
+    if (o.dump_layer_routes_only && o.dump_layer_batch.empty()) {
+        basalt::log::error("basalt", "--dump-layer-routes-only requires --dump-layer-states-batch");
+        return 2;
+    }
+    if (!o.dump_expert_sums.empty() && (o.dump_layer_batch.empty() || o.dump_layer_routes_only)) {
+        basalt::log::error("basalt", "--dump-expert-sums requires --dump-layer-states-batch without --dump-layer-routes-only");
+        return 2;
+    }
+    if ((o.dump_expert_sums.empty() && o.dump_layer_batch.empty() != o.dump_layer_dir.empty()) ||
+        (!o.dump_layer_batch.empty() && (!o.dump_layer_states.empty() || !o.tokens.empty() || !o.dump_residual.empty()))) {
+        basalt::log::error("basalt", "use --dump-layer-states-batch with --dump-layer-states-dir and no one-shot input or dump");
+        return 2;
+    }
+    if (o.capture_layers()) {
+        if (o.serve || !o.generates || o.gpu_plan || o.prefill_until || (o.prefill_given && o.prefill_chunk <= 0) ||
+            !o.dump_mixed.empty() || !o.dump_final_r.empty() ||
+            (!o.dump_residual.empty() && (o.dump_residual == o.dump_layer_states ||
+                                          o.dump_residual == o.dump_layer_states + ".routes"))) {
+            basalt::log::error("basalt", "--dump-layer-states needs one full CLI prefill, no head dumps and a distinct output path");
+            return 2;
+        }
+        o.max_new = 0;
+        o.generates = false;
+        o.cvec_files.clear();   // no earlier layer may steer a later tap
+        o.cvec_experts.clear();
+    } else if (!o.cvec_experts.empty() && (o.cvec_files.empty() || o.cvec_mode != 0)) {
+        basalt::log::error("basalt", "--cvec-experts requires a control vector and --cvec-mode project");
+        return 2;
+    } else if (!o.dump_layer_positions.empty() || o.dump_layer_cap_mib) {
+        basalt::log::error("basalt", "layer dump options require --dump-layer-states");
+        return 2;
+    }
     // every request is served in a slot; a K/V whose attention has no batch kernels (rotated 4-bit and K8Vx formats) runs
     // each slot's window on the verifier's solo path, the slots taking turns
     if (o.serve) o.batch = std::max(o.batch, 1);

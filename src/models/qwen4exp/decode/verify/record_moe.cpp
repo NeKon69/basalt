@@ -244,7 +244,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         try {
             dec_moe_combine(v_.parts_, v_.dm_->m_rows, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
-                            sh_read ? v_.sh_g_ : nullptr);
+                            sh_read ? v_.sh_g_ : nullptr, cvec().projects_experts(l));
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
@@ -283,11 +283,13 @@ bool Verifier::WindowRecorder::layer_tail(int64_t l) {
     if (l == g.n_layers - 1) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+            if (cvec().covers(l)) cvec_apply_post(Rt(0), l, n, nullptr, nullptr, cs);
         }
     } else if (cvec().covers(l)) {
-        cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
+        cvec_apply_post(Rt(0), l, n, v_.bo_, v_.inj2_, cs);
     }
+    if (cvec().projects_experts(l))
+        cvec_apply_experts(Rt(0), l, n, (int) K, v_.ids_, v_.w_, v_.inj2_, v_.parts_, nullptr, false, cs);
     return true;
 }
 

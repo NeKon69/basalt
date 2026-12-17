@@ -14,6 +14,13 @@ from pathlib import Path
 
 # (model, words, exit code or None, a line of stdout or part of stderr that must be there)
 CASES = [
+    ("qwen4exp", ["--dump-layer-half", "3"], 2, "--dump-layer-half: 1 or 2"),
+    ("qwen4exp", ["--dump-layer-half", "2"], 2, "--dump-layer-half requires"),
+    ("qwen4exp", ["--dump-layer-states-batch", "m.jsonl", "--dump-layer-states-dir", "out",
+                  "--dump-layer-routes-only", "--dump-layer-half", "1"], 2, "--dump-layer-half requires"),
+    ("qwen4exp", ["--dump-layer-states-batch", "m.jsonl", "--dump-expert-sums", "out.bes"],
+     None, 'qwen4exp.dump_expert_sums="out.bes"'),
+    ("qwen4exp", ["--dump-expert-sums", ""], 2, "--dump-expert-sums needs a path"),
     ("-", ["--max-new", "12"], None, "max_new=12"),                                   # an integer: the whole word
     ("-", ["--max-new", "12x"], 2, "--max-new needs an integer within range"),
     ("-", ["--max-new", "abc"], 2, "--max-new needs an integer within range"),
@@ -30,6 +37,12 @@ CASES = [
     ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
     ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
     ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
+    ("qwen4exp", [], None, "qwen4exp.cvec_stream_mask=-1"),
+    ("qwen4exp", ["--serve", "--cvec-mode", "project", "--cvec-stream-mask", "2"], None, "qwen4exp.cvec_stream_mask=2"),
+    ("qwen4exp", ["--cvec-stream-mask", "0"], None, "qwen4exp.cvec_stream_mask=0"),
+    ("qwen4exp", ["--cvec-stream-mask", "-1"], 2, "--cvec-stream-mask needs a nonnegative integer within range"),
+    ("qwen4exp", ["--control-vector", "v.gguf", "--cvec-mode", "project", "--cvec-experts", "picks.txt"],
+     None, 'qwen4exp.cvec_experts="picks.txt"'),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),

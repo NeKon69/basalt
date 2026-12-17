@@ -46,17 +46,35 @@ bool upload_here(std::string& err) {
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+__device__ __forceinline__ float block_sum(float dot) {
+    __shared__ float part[THREADS / 32];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float p = threadIdx.x < THREADS / 32 ? part[threadIdx.x] : 0.0f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+        if (threadIdx.x == 0) part[0] = p;
+    }
+    __syncthreads();
+    return part[0];
+}
+
 // one block per (token, stream): the pending write, then h . v over the stream, then the update.  The tokens ride the
 // grid's x, whose limit is 2^31 - 1: grid y stops at 65535, a prompt chunk of 65536 rows and more.
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
-                            int64_t inj_ld, int write) {
+                            int64_t inj_ld, int write, int stream_mask) {
     const int64_t t = blockIdx.x;
     const int c = blockIdx.y;
     float* r = R + t * r_ld + (int64_t) c * n;
     const float s = s_l[layer];
-    const bool steer = *on != 0 && s != 0.0f;   // uniform over the block
+    // An unselected stream still needs its pending FFN write.
+    const bool selected = stream_mask == -1 || (c < 32 && ((unsigned) stream_mask & (1u << c)));
+    const bool steer = *on != 0 && s != 0.0f && selected;
     if (!steer && !write) return;
     const float* v = dir + layer * n;
     const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
@@ -74,19 +92,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
         }
     }
     if (steer && mode == 0) {
-        __shared__ float part[THREADS / 32];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
-        __syncthreads();
-        if (threadIdx.x < 32) {
-            float p = threadIdx.x < THREADS / 32 ? part[threadIdx.x] : 0.0f;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
-            if (threadIdx.x == 0) part[0] = p;
-        }
-        __syncthreads();
-        dot = part[0] * s;   // s (h . v)
+        dot = block_sum(dot) * s;   // s (h . v)
     }
 #pragma unroll
     for (int k = 0; k < MAXK; ++k) {
@@ -99,14 +105,55 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
     }
 }
 
+// One block per token. Project the weighted sum by linearity, then gate it for each stream.
+__device__ void expert_stage(int64_t t, float* R, const float* v, const float* extra, int E, const int* on,
+                             int n, int hc, int k, const int32_t* ids, const float* weights, const float* inj,
+                             const void* rows, const int32_t* slot, bool bf16) {
+    if (!*on) return;
+    float dot = 0.0f;
+    bool active = false;
+    for (int j = 0; j < k; ++j) {
+        const int64_t i = t * k + j;
+        const int e = ids[i];
+        if ((unsigned) e >= (unsigned) E || extra[e] == 0.0f || weights[i] == 0.0f) continue;
+        active = true;
+        const int64_t base = (slot ? slot[i] : i) * n;
+        float p = 0.0f;
+        for (int d = threadIdx.x; d < n; d += THREADS) {
+            const float x = bf16 ? __uint_as_float((unsigned) static_cast<const uint16_t*>(rows)[base + d] << 16)
+                                 : static_cast<const float*>(rows)[base + d];
+            p = fmaf(x, v[d], p);
+        }
+        dot = fmaf(weights[i] * extra[e], p, dot);
+    }
+    if (!active) return;
+    dot = block_sum(dot);
+    for (int c = 0; c < hc; ++c) {
+        const int64_t i = t * hc + c;
+        const float delta = dot * (2.0f * sigmoidf_(inj[i] / (float) hc));
+        float* r = R + i * n;
+        for (int d = threadIdx.x; d < n; d += THREADS) r[d] = fmaf(-delta, v[d], r[d]);
+    }
+}
+
+__global__ void expert_kernel(float* R, const float* v, const float* extra, int E, const int* on,
+                              int n, int hc, int k, const int32_t* ids, const float* weights, const float* inj,
+                              const void* rows, const int32_t* slot, bool bf16) {
+    expert_stage(blockIdx.x, R, v, extra, E, on, n, hc, k, ids, weights, inj, rows, slot, bf16);
+}
+
 }  // namespace
 
 const Cvec& cvec() { return g_cvec; }
 
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err) {
+                 int64_t n_embd, int64_t hc, std::string& err, const std::vector<float>& extra, int stream_mask) {
     if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK) { err = "control vector: unsupported n_embd"; return false; }
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
+    if (!extra.empty() && (mode != 0 || extra.size() % s.size())) {
+        err = "control vector: invalid expert table";
+        return false;
+    }
     int prev = 0;   // a new vector replaces the old one on every device
     cudaGetDevice(&prev);
     for (int d = 0; d < kDevices; ++d) {
@@ -122,6 +169,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     g_cvec = Cvec{};
     g_dir_host = dir;
     g_s_host = s;
+    g_s_host.insert(g_s_host.end(), extra.begin(), extra.end());   // replicated with the residual strengths
     g_on_host = true;
     if (!upload_here(err)) {
         g_dir_host.clear();
@@ -134,11 +182,18 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     g_cvec.s = t.s;
     g_cvec.on = t.on;
     g_cvec.mode = mode;
+    if (mode == 0) g_cvec.stream_mask = stream_mask;
     g_cvec.first = first;
     g_cvec.last = last;
     g_cvec.n_embd = n_embd;
     g_cvec.hc = hc;
     g_cvec.steered.assign(s.size(), false);
+    g_cvec.experts = (int) (extra.size() / s.size());
+    if (!extra.empty()) {
+        g_cvec.extra.assign(s.size(), false);
+        for (size_t i = 0; i < extra.size(); ++i)
+            if (extra[i] != 0.0f) g_cvec.extra[i / g_cvec.experts] = true;
+    }
     for (size_t l = 0; l < s.size(); ++l) g_cvec.steered[l] = s[l] != 0.0f;
     return true;
 }
@@ -170,8 +225,21 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     const dim3 grid((unsigned) T, (unsigned) g_cvec.hc);
     cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
-                                                            inj, inj_ld, write ? 1 : 0);
+                                                            inj, inj_ld, write ? 1 : 0, g_cvec.stream_mask);
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
+}
+
+void cvec_apply_experts(float* R, int64_t layer, int64_t T, int k, const int32_t* ids, const float* weights,
+                        const float* inj, const void* rows, const int32_t* slot, bool bf16, void* stream) {
+    if (!g_cvec.projects_experts(layer) || T < 1) return;
+    const DevTables& t = g_dev[cur_device()];
+    if (!t.dir) throw std::runtime_error("cvec_apply_experts: missing device tables");
+    const int E = g_cvec.experts;
+    const float* extra = t.s + g_cvec.steered.size() + layer * E;
+    expert_kernel<<<(unsigned) T, THREADS, 0, (cudaStream_t) stream>>>(
+        R, t.dir + layer * g_cvec.n_embd, extra, E, t.on, (int) g_cvec.n_embd, (int) g_cvec.hc,
+        k, ids, weights, inj, rows, slot, bf16);
+    if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply_experts: launch failed");
 }
 
 }  // namespace basalt::kernels
